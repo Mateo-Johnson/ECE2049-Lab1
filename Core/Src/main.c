@@ -21,17 +21,12 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdbool.h>
 #include "Adafruit_ST7735_Macros.h"
 #include "Adafruit_TFTShield18_Macros.h"
-#include "dwt_module.h"
 #include "Adafruit_TFTShield18_API.h"
 #include "Adafruit_ST7735_API.h"
-#include "stm32h5xx_hal.h"
-
-#include "buzzer.h"
-#include "stm32h5xx_hal_tim.h"
-
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -41,12 +36,50 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+/* ---------------- Space Defender: game settings and types ---------------- */
+#define FIELD_W         128
+#define FIELD_H         140     /* screen is 160 tall; top 20 px are the HUD */
+#define SIM_STEP_MS     33      /* one game update (about 30 per second)     */
+
+#define SHIP_W          11
+#define SHIP_H          10
+#define SHIP_Y          (FIELD_H - SHIP_H - 4)
+
+#define MAX_HP          4
+#define INVULN_MS       1500    /* CUSTOM #2 */
+#define WAVE_MS         30000   /* CUSTOM #1: a new wave every 30 s          */
+#define SHIELD_MAX_MS   2500    /* how long a full shield can stay up        */
+#define SHIELD_MIN_MS   500     /* charge needed to raise it again           */
+
+/* Order matches buttons S1..S4 */
+typedef enum { WPN_SINGLE = 0, WPN_SPREAD, WPN_RAPID, WPN_SHIELD, WPN_COUNT } Weapon;
+
+typedef struct
+{
+    uint32_t timeMs;        /* survival time                                 */
+    uint8_t  hp;
+    uint8_t  wave;          /* 1..3                                          */
+    uint8_t  shieldUp;
+    Weapon   weapon;
+    int16_t  shipX;         /* left edge of the ship                         */
+} GameInfo;
+
+/* Provided by the platform */
+uint32_t Game_Random(void);
+
+void Game_Reset(void);
+/* Advance one step. pressed: bit i set if button S(i+1) was newly pressed. */
+void Game_Step(uint8_t pressed, int16_t shipX);
+const GameInfo *Game_Info(void);
+/* 0..100: weapon cooldown progress, or shield charge */
+uint8_t Game_ReadyPercent(void);
+/* Draw the play field. fb holds FIELD_W * FIELD_H byte-swapped RGB565 pixels */
+void Game_Render(uint16_t *fb);
 
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
-#define SET_BUZZER_VOLUME(vol) \ __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, (__HAL_TIM_GET_AUTORELOAD(&htim1) * (vol)) / 200)
 
 /* USER CODE END PM */
 
@@ -66,117 +99,40 @@ DMA_HandleTypeDef handle_GPDMA1_Channel7;
 TIM_HandleTypeDef htim1;
 
 /* USER CODE BEGIN PV */
-Buzzer buzzer1 = {
-  &htim1,
-  TIM_CHANNEL_1,
-  false
-};
+/* Space Defender
+ *
+ * Wiring
+ *   Buttons S1..S4 : PC0, PC12, PC4, PC5  (to GND, internal pull-ups)
+ *                    S1 single, S2 spread, S3 rapid, S4 shield
+ *   LEDs 1..4 (HP) : PD2, PC11, PB0, PC10 (each through 330 ohm to GND)
+ *   Potentiometer  : wiper to PA1 (Arduino A1), ends to 3V3 and GND
+ *   Joystick press (SELECT, on the shield): start / back to menu
+ */
+#define HUD_H             (160 - FIELD_H)
+#define COLOR_DKGRAY      0x2104
+#define GAMEOVER_LOCK_MS  1000    /* so a late button press can't skip it */
 
-extern Note const chromaticScale[NUM_NOTES];
+typedef enum { STATE_WELCOME, STATE_PLAYING, STATE_GAME_OVER } State;
 
-#define SELECT_PRESSED()  ((TFTShield18_readButtons() & TFTSHIELD_BUTTON_IN) == 0)
+/* ---- Shared with the TIM2 ISR ---- */
+volatile uint32_t g_ms = 0;
+volatile uint8_t  g_pressed = 0;      /* latched new button presses */
 
-/* ---- Colors (RGB565) ---- */
-#define COLOR_GRAY    0x7BEF
-#define COLOR_DKGRAY  0x2104
+extern volatile bool spiTxDone;       /* set by the SPI DMA callback */
 
-/* ---- Screen layout (128 x 160, rotation 0): 4 lanes, 32 px each ---- */
-#define NUM_LANES       4
-#define LANE_W          32
-#define SCORE_BAR_H     12
-#define TOP_Y           14      /* y where a note appears                    */
-#define HIT_Y           120     /* y of a note's top edge at the perfect time*/
-#define NOTE_H          10
-#define NOTE_W          24
-#define NOTE_BOTTOM_Y   140     /* last y a note is drawn at                 */
-#define KEY_Y           150     /* row of "key" indicators at the bottom     */
-#define KEY_H           9
+static uint16_t framebuffer[FIELD_W * FIELD_H];
 
-/* ---- Timing (all in milliseconds) ---- */
-#define MS_PER_PX         10                                /* fall speed 0.1 px/ms */
-#define TRAVEL_MS         ((HIT_Y - TOP_Y) * MS_PER_PX)     /* spawn -> hit line    */
-#define HIT_WINDOW_MS     150     /* +/- this much around the perfect time counts */
-#define NOTE_GAP_MS       40      /* silence at end of each note (articulation)   */
-#define FRAME_MS          40      /* display refresh period (25 fps)              */
-#define SELECT_LOCKOUT_MS 50      /* software debounce for SELECT                 */
-#define WIN_PERCENT       60      /* % of notes that must be hit to win           */
+static State    state;
+static uint32_t stateStartMs;
+static uint32_t gameStartMs;          /* hardware time when the run began  */
+static uint32_t bestMs = 0;           /* CUSTOM #3: kept until power off   */
+static uint32_t potFiltered = 2048;
 
-/* ---- Song data structure -------------------------------------------------
- * One entry per note: which lane/button, which chromatic note + octave to
- * buzz, and how long until the NEXT note starts. 6 bytes per note after
- * padding -> 32 notes = 192 bytes (const, lives in flash).
- * Lane <-> pitch is fixed, so a given note always uses the same button/color:
- *   lane 0 = G4 (S1)   lane 1 = Bb4 (S2)   lane 2 = C5 (S3)   lane 3 = Db5 (S4)
- * (assumes chromaticScale[0] = C, [1] = C#/Db, ... [7] = G, [10] = A#/Bb)
- * ------------------------------------------------------------------------ */
-typedef struct
-{
-    uint8_t  lane;
-    uint8_t  note;        /* index into chromaticScale */
-    uint8_t  octave;
-    uint16_t durationMs;  /* time from this note's start to the next one's */
-} SongNote;
+/* HUD cache: redraw only what changed */
+static uint32_t hudSecond;
+static uint8_t  hudWave, hudWeapon, hudPercent, hudHighlight;
 
-#define G4(d)   { 0,  7, 4, (d) }
-#define BB4(d)  { 1, 10, 4, (d) }
-#define C5(d)   { 2,  0, 5, (d) }
-#define DB5(d)  { 3,  1, 5, (d) }
-
-/* "Smoke on the Water" riff - 32 notes, 4 pitches to the best of my memors */
-static const SongNote song[] = {
-    /* phrase 1 */ G4(600), BB4(600), C5(900),
-    /* phrase 2 */ G4(600), BB4(600), DB5(300), C5(900),
-    /* phrase 3 */ G4(600), BB4(600), C5(900), BB4(600), G4(1200),
-    /* repeat   */ G4(600), BB4(600), C5(900),
-                   G4(600), BB4(600), DB5(300), C5(900),
-                   G4(600), BB4(600), C5(900), BB4(600), G4(1200),
-    /* ending   */ G4(600), BB4(600), C5(900),
-                   G4(600), BB4(600), DB5(300), C5(900),
-                   G4(1200)
-};
-#define SONG_LEN  ((uint8_t)(sizeof(song) / sizeof(song[0])))
-
-static const uint16_t laneColors[NUM_LANES] = {
-    ST7735_YELLOW, ST7735_RED, ST7735_BLUE, ST7735_GREEN
-};
-
-enum { NOTE_PENDING = 0, NOTE_HIT = 1, NOTE_MISSED = 2 };
-
-typedef enum
-{
-    GAME_STATE_WELCOME = 0,
-    GAME_STATE_COUNTDOWN,
-    GAME_STATE_PLAYING,
-    GAME_STATE_RESULT
-} GameState;
-
-/* ---- State shared between ISR and main loop ---- */
-volatile GameState gameState  = GAME_STATE_WELCOME;
-volatile uint32_t  g_ms       = 0;     
-volatile uint32_t  countdownMs = 0;
-volatile uint32_t  songTimeMs  = 0;   
-volatile uint8_t   hits = 0, misses = 0;
-volatile uint8_t   scoreDirty = 0;    
-volatile uint8_t   frameFlag  = 0; 
-volatile uint8_t   noteStatus[SONG_LEN];
-
-/* ---- ISR-private song state ---- */
-uint32_t noteHitTime[SONG_LEN];     
-uint32_t songEndMs = 0;
-uint8_t  nextNote = 0;           
-uint8_t  missScanIdx = 0;     
-uint8_t  prevMask = 0;
-uint8_t  frameDiv = 0;
-uint8_t  buzzerOn = 0;
-uint32_t noteOffAt = 0;
-
-/* ---- Main-loop-private drawing state ---- */
-int16_t prevY[SONG_LEN];
-uint8_t drawnStatus[SONG_LEN];
-uint8_t lastKeyMask = 0xFF;
-uint8_t lastCountNum = 0;
-
-/* External LEDs amd buttons */
+/* External LEDs and buttons */
 GPIO_TypeDef* ledPorts[4] = { GPIOD, GPIOC, GPIOB, GPIOC };
 uint8_t       ledNums[4]  = { 2, 11, 0, 10 };
 
@@ -197,13 +153,358 @@ static void MX_TIM1_Init(void);
 /* USER CODE BEGIN PFP */
 void Game_GPIO_Init(void);
 void Game_Timer_Init(void);
+void Pot_Init(void);
 void LEDs_Set(uint8_t mask);
-void LEDs_AllOff(void);
 uint8_t Button_Mask(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* ---------------- Game logic, collision grid and sprites ----------------- */
+#define MAX_ASTEROIDS   12      /* must stay <= 16: one bit each in the grid */
+#define MAX_BULLETS     24
+#define NUM_STARS       20
+
+/* 2D collision grid: each cell is a bitmask of the asteroids touching it */
+#define CELL            8
+#define GRID_COLS       ((FIELD_W + CELL - 1) / CELL)
+#define GRID_ROWS       ((FIELD_H + CELL - 1) / CELL)
+
+/* RGB565, byte-swapped because the framebuffer is sent byte by byte */
+#define RGB(c)          ((uint16_t)((((c) & 0xFF) << 8) | ((c) >> 8)))
+#define C_BLACK         RGB(0x0000)
+#define C_WHITE         RGB(0xFFFF)
+#define C_GRAY          RGB(0x7BEF)
+#define C_BROWN         RGB(0xA285)
+#define C_ORANGE        RGB(0xFD20)
+#define C_CYAN          RGB(0x07FF)
+#define C_YELLOW        RGB(0xFFE0)
+#define C_GREEN         RGB(0x07E0)
+#define C_RED           RGB(0xF800)
+
+typedef struct { int32_t x, y, vy; uint8_t size, hp, active; } Asteroid; /* y, vy in 1/16 px */
+typedef struct { int16_t x, y; int8_t vx, vy; uint8_t damage, active; } Bullet;
+
+/* CUSTOM #1: speed (1/16 px per step) and spawn interval for each wave */
+static const struct { uint8_t speed; uint16_t spawnMs; } waves[3] = {
+    { 16, 900 }, { 24, 650 }, { 36, 450 }
+};
+
+static const struct { uint16_t cooldownMs; uint8_t damage; } guns[3] = {
+    { 350, 3 },     /* single: one shot kills a big asteroid */
+    { 700, 1 },     /* spread: three angled shots            */
+    { 120, 1 },     /* rapid                                 */
+};
+
+static GameInfo info;
+static Asteroid ast[MAX_ASTEROIDS];
+static Bullet   bul[MAX_BULLETS];
+static uint16_t grid[GRID_ROWS][GRID_COLS];
+static struct { uint8_t x, y; } stars[NUM_STARS];
+static uint32_t nextShotMs, nextSpawnMs, invulnUntilMs;
+static int32_t  shieldMs;
+
+const GameInfo *Game_Info(void) { return &info; }
+
+void Game_Reset(void)
+{
+    memset(&info, 0, sizeof(info));
+    memset(ast, 0, sizeof(ast));
+    memset(bul, 0, sizeof(bul));
+    info.hp     = MAX_HP;
+    info.wave   = 1;
+    info.weapon = WPN_SINGLE;
+    info.shipX  = (FIELD_W - SHIP_W) / 2;
+    nextShotMs = 0;
+    nextSpawnMs = 1000;
+    invulnUntilMs = 0;
+    shieldMs = SHIELD_MAX_MS;
+
+    for (int i = 0; i < NUM_STARS; i++)
+    {
+        stars[i].x = (uint8_t)(Game_Random() % FIELD_W);
+        stars[i].y = (uint8_t)(Game_Random() % FIELD_H);
+    }
+}
+
+uint8_t Game_ReadyPercent(void)
+{
+    if (info.weapon == WPN_SHIELD)
+        return (uint8_t)(shieldMs * 100 / SHIELD_MAX_MS);
+
+    uint32_t cd = guns[info.weapon].cooldownMs;
+    if (info.timeMs >= nextShotMs || nextShotMs - info.timeMs > cd)
+        return 100;
+    return (uint8_t)(100 - (nextShotMs - info.timeMs) * 100 / cd);
+}
+
+/* ------------------------------- collision ------------------------------ */
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/* Returns the bitmask of asteroids in the cells covered by a rectangle.
+ * If stamp != 0, also marks those bits in the cells. */
+static uint16_t Grid_Rect(int x, int y, int w, int h, uint16_t stamp)
+{
+    if (x + w <= 0 || x >= FIELD_W || y + h <= 0 || y >= FIELD_H)
+        return 0;
+
+    uint16_t found = 0;
+    int c1 = clampi(x, 0, FIELD_W - 1) / CELL, c2 = clampi(x + w - 1, 0, FIELD_W - 1) / CELL;
+    int r1 = clampi(y, 0, FIELD_H - 1) / CELL, r2 = clampi(y + h - 1, 0, FIELD_H - 1) / CELL;
+
+    for (int r = r1; r <= r2; r++)
+        for (int c = c1; c <= c2; c++)
+        {
+            grid[r][c] |= stamp;
+            found |= grid[r][c];
+        }
+    return found;
+}
+
+/* The grid narrows the search; this confirms the pixels really overlap */
+static int Overlaps(const Asteroid *a, int x, int y, int w, int h)
+{
+    int ay = a->y / 16;
+    return x < a->x + a->size && x + w > a->x && y < ay + a->size && y + h > ay;
+}
+
+/* ------------------------------- spawning ------------------------------- */
+static void Spawn_Asteroid(void)
+{
+    for (int i = 0; i < MAX_ASTEROIDS; i++)
+    {
+        if (ast[i].active)
+            continue;
+        uint8_t big = (Game_Random() % 4) == 0;
+        ast[i].size   = big ? 15 : 9;
+        ast[i].hp     = big ? 3 : 1;
+        ast[i].x      = (int32_t)(Game_Random() % (uint32_t)(FIELD_W - ast[i].size + 1));
+        ast[i].y      = -(int32_t)ast[i].size * 16;
+        ast[i].vy     = waves[info.wave - 1].speed + (int32_t)(Game_Random() % 6);
+        ast[i].active = 1;
+        return;
+    }
+}
+
+static void Add_Bullet(int x, int vx, uint8_t damage)
+{
+    for (int i = 0; i < MAX_BULLETS; i++)
+    {
+        if (bul[i].active)
+            continue;
+        bul[i] = (Bullet){ (int16_t)x, SHIP_Y - 4, (int8_t)vx, -5, damage, 1 };
+        return;
+    }
+}
+
+static void Fire(void)
+{
+    if (info.weapon == WPN_SHIELD || info.timeMs < nextShotMs)
+        return;
+
+    int x = info.shipX + SHIP_W / 2 - 1;
+    uint8_t dmg = guns[info.weapon].damage;
+
+    Add_Bullet(x, 0, dmg);
+    if (info.weapon == WPN_SPREAD)
+    {
+        Add_Bullet(x, -2, dmg);
+        Add_Bullet(x,  2, dmg);
+    }
+    nextShotMs = info.timeMs + guns[info.weapon].cooldownMs;
+}
+
+/* -------------------------------- update -------------------------------- */
+void Game_Step(uint8_t pressed, int16_t shipX)
+{
+    if (info.hp == 0)
+        return;
+
+    info.timeMs += SIM_STEP_MS;
+    info.shipX = (int16_t)clampi(shipX, 0, FIELD_W - SHIP_W);
+
+    for (int i = 0; i < WPN_COUNT; i++)
+        if (pressed & (1u << i))
+            info.weapon = (Weapon)i;
+
+    uint32_t w = 1 + info.timeMs / WAVE_MS;
+    info.wave = (uint8_t)(w > 3 ? 3 : w);
+
+    /* shield: drains while raised, recharges (slowly) while another weapon is out */
+    if (info.weapon == WPN_SHIELD)
+    {
+        if (!info.shieldUp && shieldMs >= SHIELD_MIN_MS)
+            info.shieldUp = 1;
+        if (info.shieldUp)
+        {
+            shieldMs -= SIM_STEP_MS;
+            if (shieldMs <= 0) { shieldMs = 0; info.shieldUp = 0; }
+        }
+    }
+    else
+    {
+        info.shieldUp = 0;
+        shieldMs = clampi(shieldMs + SIM_STEP_MS / 4, 0, SHIELD_MAX_MS);
+    }
+
+    if (info.timeMs >= nextSpawnMs)
+    {
+        Spawn_Asteroid();
+        nextSpawnMs = info.timeMs + waves[info.wave - 1].spawnMs;
+    }
+
+    Fire();
+
+    for (int i = 0; i < NUM_STARS; i++)
+        stars[i].y = (uint8_t)((stars[i].y + 1) % FIELD_H);
+
+    /* move asteroids and rebuild the grid */
+    memset(grid, 0, sizeof(grid));
+    for (int i = 0; i < MAX_ASTEROIDS; i++)
+    {
+        if (!ast[i].active)
+            continue;
+        ast[i].y += ast[i].vy;
+        if (ast[i].y / 16 >= FIELD_H)
+            ast[i].active = 0;
+        else
+            Grid_Rect(ast[i].x, ast[i].y / 16, ast[i].size, ast[i].size, (uint16_t)(1u << i));
+    }
+
+    /* bullets vs asteroids */
+    for (int b = 0; b < MAX_BULLETS; b++)
+    {
+        Bullet *s = &bul[b];
+        if (!s->active)
+            continue;
+        s->x += s->vx;
+        s->y += s->vy;
+        if (s->y < -4 || s->x < -2 || s->x >= FIELD_W)
+        {
+            s->active = 0;
+            continue;
+        }
+        /* the rectangle includes the path just travelled, so nothing is skipped */
+        uint16_t near = Grid_Rect(s->x, s->y, 2, 4 - s->vy, 0);
+        for (int i = 0; near != 0; i++, near >>= 1)
+        {
+            if ((near & 1u) && ast[i].active && Overlaps(&ast[i], s->x, s->y, 2, 4 - s->vy))
+            {
+                s->active = 0;
+                if (ast[i].hp <= s->damage) ast[i].active = 0;
+                else                        ast[i].hp -= s->damage;
+                break;
+            }
+        }
+    }
+
+    /* ship vs asteroids (hitbox is a little smaller than the sprite) */
+    int hx = info.shipX + 1, hy = SHIP_Y + 2, hw = SHIP_W - 2, hh = SHIP_H - 2;
+    if (info.shieldUp)
+    {
+        hx = info.shipX - 3; hy = SHIP_Y - 3; hw = SHIP_W + 6; hh = SHIP_H + 6;
+    }
+
+    uint16_t near = Grid_Rect(hx, hy, hw, hh, 0);
+    for (int i = 0; near != 0; i++, near >>= 1)
+    {
+        if (!(near & 1u) || !ast[i].active || !Overlaps(&ast[i], hx, hy, hw, hh))
+            continue;
+
+        if (info.shieldUp)
+        {
+            ast[i].active = 0;                  /* shield destroys it        */
+        }
+        else if (info.timeMs >= invulnUntilMs)
+        {
+            ast[i].active = 0;
+            info.hp--;
+            invulnUntilMs = info.timeMs + INVULN_MS;
+            if (info.hp == 0)
+                return;
+        }
+    }
+}
+
+/* ------------------------------- drawing -------------------------------- */
+static void Rect(uint16_t *fb, int x, int y, int w, int h, uint16_t c)
+{
+    for (int j = y; j < y + h; j++)
+        for (int i = x; i < x + w; i++)
+            if (i >= 0 && i < FIELD_W && j >= 0 && j < FIELD_H)
+                fb[j * FIELD_W + i] = c;
+}
+
+static void Draw_Asteroid(uint16_t *fb, const Asteroid *a)
+{
+    int r = a->size / 2;
+    int cx = a->x + r, cy = a->y / 16 + r;
+
+    for (int dy = -r; dy <= r; dy++)
+        for (int dx = -r; dx <= r; dx++)
+            if (dx * dx + dy * dy <= r * r + r)
+                Rect(fb, cx + dx, cy + dy, 1, 1, C_BROWN);
+
+    Rect(fb, cx - r / 2, cy - r / 2, 2, 2, C_GRAY);     /* craters */
+    Rect(fb, cx + r / 3, cy + r / 4, 2, 2, C_GRAY);
+}
+
+static void Draw_Ship(uint16_t *fb)
+{
+    static const char *const art[SHIP_H] = {
+        ".....W.....",
+        ".....W.....",
+        "....WCW....",
+        "....WCW....",
+        "...WWWWW...",
+        "..WWWWWWW..",
+        "WWWWWWWWWWW",
+        "WWW.WWW.WWW",
+        "W...O.O...W",
+        "....O.O....",
+    };
+
+    for (int j = 0; j < SHIP_H; j++)
+        for (int i = 0; i < SHIP_W; i++)
+        {
+            char p = art[j][i];
+            if (p != '.')
+                Rect(fb, info.shipX + i, SHIP_Y + j, 1, 1,
+                     p == 'W' ? C_WHITE : (p == 'C' ? C_CYAN : C_ORANGE));
+        }
+}
+
+void Game_Render(uint16_t *fb)
+{
+    memset(fb, 0, FIELD_W * FIELD_H * sizeof(uint16_t));
+
+    for (int i = 0; i < NUM_STARS; i++)
+        Rect(fb, stars[i].x, stars[i].y, 1, 1, C_GRAY);
+
+    for (int i = 0; i < MAX_ASTEROIDS; i++)
+        if (ast[i].active)
+            Draw_Asteroid(fb, &ast[i]);
+
+    for (int i = 0; i < MAX_BULLETS; i++)
+        if (bul[i].active)
+            Rect(fb, bul[i].x, bul[i].y, 2, 4,
+                 bul[i].damage > 1 ? C_CYAN : (bul[i].vx ? C_GREEN : C_YELLOW));
+
+    /* blink the ship while invulnerable */
+    if (info.timeMs >= invulnUntilMs || ((info.timeMs / 100) & 1))
+        Draw_Ship(fb);
+
+    if (info.shieldUp)
+    {
+        int x = info.shipX - 3, y = SHIP_Y - 3, w = SHIP_W + 6, h = SHIP_H + 6;
+        Rect(fb, x + 2, y, w - 4, 1, C_CYAN);
+        Rect(fb, x + 2, y + h - 1, w - 4, 1, C_CYAN);
+        Rect(fb, x, y + 2, 1, h - 4, C_CYAN);
+        Rect(fb, x + w - 1, y + 2, 1, h - 4, C_CYAN);
+    }
+}
+
+/* ---------------- Hardware, screens and HUD ------------------------------ */
 void Game_GPIO_Init(void)
 {
     RCC->AHB2ENR |= (RCC_AHB2ENR_GPIOBEN | RCC_AHB2ENR_GPIOCEN | RCC_AHB2ENR_GPIODEN);
@@ -221,7 +522,7 @@ void Game_GPIO_Init(void)
         buttonPorts[i]->PUPDR &= ~(3u << (buttonNums[i] * 2));
         buttonPorts[i]->PUPDR |=  (1u << (buttonNums[i] * 2));
     }
-    LEDs_AllOff();
+    LEDs_Set(0);
 }
 
 void LEDs_Set(uint8_t mask)
@@ -235,12 +536,7 @@ void LEDs_Set(uint8_t mask)
     }
 }
 
-void LEDs_AllOff(void)
-{
-    LEDs_Set(0);
-}
-
-/* REQUIREMENT 1: bit i = 1 when button S(i+1) is pressed (S1 -> 0x01, S3 -> 0x04) */
+/* bit i = 1 when button S(i+1) is pressed (S1 -> 0x01, S3 -> 0x04) */
 uint8_t Button_Mask(void)
 {
     uint8_t m = 0;
@@ -272,391 +568,255 @@ void Game_Timer_Init(void)
     TIM2->CR1 |= TIM_CR1_CEN;
 }
 
-/* Timer-based wait, used ONLY once at start-up for the shield reset. */
-static void Wait_Ms_Timer(uint32_t ms)
+static void Wait_Ms(uint32_t ms)
 {
     uint32_t start = g_ms;
-    while ((g_ms - start) < ms) { }
+    while ((g_ms - start) <= ms) { }
 }
 
-/* ---------------------------- Song / game logic ------------------------- */
-static void Song_Init(void)
+/* Called every 1 ms by TIM2: keeps time and debounces the buttons */
+static void Game_Tick(void)
 {
-    uint32_t t = TRAVEL_MS;
-    for (int i = 0; i < SONG_LEN; i++)
+    static uint8_t last = 0, stable = 0;
+
+    g_ms++;
+    if ((g_ms % 5) == 0)
     {
-        noteHitTime[i] = t;
-        t += song[i].durationMs;
+        uint8_t now = Button_Mask();
+        if (now == last && now != stable)     /* same for two samples */
+        {
+            g_pressed |= (uint8_t)(now & ~stable);
+            stable = now;
+        }
+        last = now;
     }
-    songEndMs = t;
+}
+
+static uint8_t Take_Presses(void)
+{
+    __disable_irq();
+    uint8_t p = g_pressed;
+    g_pressed = 0;
+    __enable_irq();
+    return p;
+}
+
+/* ---------------------- ADC1 on PA1 (channel 1) ------------------------ */
+/* Register level, because the ADC HAL driver isn't part of this project. */
+void Pot_Init(void)
+{
+    RCC->AHB2ENR |= RCC_AHB2ENR_GPIOAEN | RCC_AHB2ENR_ADCEN;
+    __IO uint32_t tmp = RCC->AHB2ENR;
+    (void)tmp;
+
+    GPIOA->MODER |=  (3u << (1 * 2));               /* analog mode */
+    GPIOA->PUPDR &= ~(3u << (1 * 2));
+
+    ADC12_COMMON->CCR |= ADC_CCR_CKMODE;            /* ADC clock = HCLK / 4 */
+
+    ADC1->CR &= ~ADC_CR_DEEPPWD;
+    ADC1->CR |= ADC_CR_ADVREGEN;
+    Wait_Ms(1);                                     /* regulator start-up */
+
+    ADC1->CR |= ADC_CR_ADCAL;
+    while (ADC1->CR & ADC_CR_ADCAL) { }
+    Wait_Ms(1);
+
+    ADC1->ISR = ADC_ISR_ADRDY;
+    ADC1->CR |= ADC_CR_ADEN;
+    while (!(ADC1->ISR & ADC_ISR_ADRDY)) { }
+
+    ADC1->SMPR1 = 6u << ADC_SMPR1_SMP1_Pos;         /* long sample time */
+    ADC1->SQR1  = 1u << ADC_SQR1_SQ1_Pos;           /* one conversion: ch 1 */
+}
+
+static uint32_t Pot_Read(void)
+{
+    ADC1->CR |= ADC_CR_ADSTART;
+    while (!(ADC1->ISR & ADC_ISR_EOC)) { }
+    return ADC1->DR;                                /* 0..4095, clears EOC */
+}
+
+/* Smooth the reading and scale it to the ship's X position */
+static int16_t Ship_X_From_Pot(void)
+{
+    potFiltered = (potFiltered * 3 + Pot_Read()) / 4;
+
+    int32_t v = (int32_t)potFiltered - 60;          /* small end margins */
+    if (v < 0)    v = 0;
+    if (v > 3975) v = 3975;
+    return (int16_t)(v * (FIELD_W - SHIP_W) / 3975);
+}
+
+uint32_t Game_Random(void)
+{
+    uint32_t r = 0;
+    HAL_RNG_GenerateRandomNumber(&hrng, &r);
+    return r;
+}
+
+/* ------------------------------ display -------------------------------- */
+/* Send the whole play field in one DMA transfer (no flicker) */
+static void Push_Field(void)
+{
+    HAL_GPIO_WritePin(DISP_CS_GPIO_Port, DISP_CS_Pin, GPIO_PIN_RESET);
+    Display_setAddrWindow(0, HUD_H, FIELD_W, FIELD_H);
+
+    spiTxDone = false;
+    if (HAL_SPI_Transmit_DMA(&hspi2, (uint8_t *)framebuffer, sizeof(framebuffer)) != HAL_OK)
+        Error_Handler();
+    while (!spiTxDone) { }
+    while (!__HAL_SPI_GET_FLAG(&hspi2, SPI_FLAG_TXC)) { }
+
+    HAL_GPIO_WritePin(DISP_CS_GPIO_Port, DISP_CS_Pin, GPIO_PIN_SET);
+}
+
+static void Text(int16_t x, int16_t y, uint8_t size, uint16_t color, const char *s)
+{
+    Display_setTextSize(size, size);
+    Display_setTextColorWithBg(color, ST7735_BLACK);
+    Display_setCursor(x, y);
+    Display_print(s);
+}
+
+static void Format_Time(char *out, size_t n, uint32_t ms)
+{
+    uint32_t s = ms / 1000;
+    snprintf(out, n, "%02u:%02u", (unsigned)(s / 60), (unsigned)(s % 60));
+}
+
+static void Draw_HUD(void)
+{
+    static const char *const names[WPN_COUNT] = { "SINGLE", "SPREAD", "RAPID ", "SHIELD" };
+    const GameInfo *g = Game_Info();
+    char buf[16];
+
+    if (g->timeMs / 1000 != hudSecond)
+    {
+        hudSecond = g->timeMs / 1000;
+        Format_Time(buf, sizeof(buf), g->timeMs);
+        Text(2, 1, 1, ST7735_WHITE, buf);
+    }
+
+    /* wave number flashes yellow for 2 s when a new wave starts */
+    uint8_t highlight = g->wave > 1 && g->timeMs < (uint32_t)(g->wave - 1) * WAVE_MS + 2000;
+    if (g->wave != hudWave || highlight != hudHighlight)
+    {
+        hudWave = g->wave;
+        hudHighlight = highlight;
+        snprintf(buf, sizeof(buf), "WAVE %u", (unsigned)g->wave);
+        Text(90, 1, 1, highlight ? ST7735_YELLOW : ST7735_WHITE, buf);
+    }
+
+    if ((uint8_t)g->weapon != hudWeapon)
+    {
+        hudWeapon = (uint8_t)g->weapon;
+        Text(2, 11, 1, ST7735_YELLOW, names[g->weapon]);
+        hudPercent = 255;                           /* force bar redraw */
+    }
+
+    uint8_t pct = Game_ReadyPercent();
+    if (pct != hudPercent)
+    {
+        hudPercent = pct;
+        int16_t w = (int16_t)(pct * 80 / 100);
+        if (w > 0)
+            Display_fillRect(44, 12, w, 5, pct == 100 ? ST7735_GREEN : ST7735_RED);
+        if (w < 80)
+            Display_fillRect(44 + w, 12, 80 - w, 5, COLOR_DKGRAY);
+    }
+}
+
+static void Show_Welcome(void)
+{
+    char t[8], line[20];
+
+    Display_fillScreen(ST7735_BLACK);
+    Text(34, 8, 2, ST7735_CYAN, "SPACE");
+    Text(16, 28, 2, ST7735_CYAN, "DEFENDER");
+
+    Format_Time(t, sizeof(t), bestMs);
+    snprintf(line, sizeof(line), "BEST  %s", t);
+    Text(31, 56, 1, ST7735_YELLOW, line);
+
+    Text(10, 76, 1, ST7735_WHITE, "S1 Single shot");
+    Text(10, 86, 1, ST7735_WHITE, "S2 Spread shot");
+    Text(10, 96, 1, ST7735_WHITE, "S3 Rapid shot");
+    Text(10, 106, 1, ST7735_WHITE, "S4 Shield");
+    Text(10, 118, 1, ST7735_WHITE, "Turn knob to move");
+    Text(25, 140, 1, ST7735_GREEN, "Press to start");
+}
+
+static void Show_Game_Over(bool newBest)
+{
+    char t[8];
+
+    Display_fillScreen(ST7735_BLACK);
+    Text(10, 20, 2, ST7735_RED, "GAME OVER");
+    Text(34, 55, 1, ST7735_WHITE, "You survived");
+    Format_Time(t, sizeof(t), Game_Info()->timeMs);
+    Text(34, 70, 2, ST7735_WHITE, t);
+    if (newBest)
+        Text(34, 100, 1, ST7735_YELLOW, "NEW RECORD!");
+    Text(19, 135, 1, ST7735_GREEN, "Press for menu");
+}
+
+/* ---------------------------- state changes ---------------------------- */
+static void Enter_Welcome(void)
+{
+    state = STATE_WELCOME;
+    stateStartMs = g_ms;
+    LEDs_Set(0);
+    Show_Welcome();
 }
 
 static void Start_Game(void)
 {
-    for (int i = 0; i < SONG_LEN; i++)
-        noteStatus[i] = NOTE_PENDING;
+    Game_Reset();
+    potFiltered = Pot_Read();
+    hudSecond = 0xFFFFFFFF;
+    hudWave = hudWeapon = hudPercent = hudHighlight = 255;
 
-    hits = 0;
-    misses = 0;
-    songTimeMs = 0;
-    nextNote = 0;
-    missScanIdx = 0;
-    buzzerOn = 0;
-    frameDiv = 0;
-    frameFlag = 0;
-    scoreDirty = 1;
-    prevMask = Button_Mask();
-
-    countdownMs = 3000;
-    gameState = GAME_STATE_COUNTDOWN;
-}
-
-static void Reset_Game(void)
-{
-    gameState = GAME_STATE_WELCOME;
-    buzzerDisable(&buzzer1);
-    LEDs_AllOff();
-}
-
-static void Judge_Press(uint8_t lane)
-{
-    uint32_t t = songTimeMs;
-
-    for (uint8_t i = missScanIdx; i < SONG_LEN; i++)
-    {
-        if (noteHitTime[i] > (t + HIT_WINDOW_MS))
-            break;
-
-        if (noteStatus[i] == NOTE_PENDING &&
-            song[i].lane == lane &&
-            (noteHitTime[i] + HIT_WINDOW_MS) >= t)
-        {
-            noteStatus[i] = NOTE_HIT;
-            hits++;
-            scoreDirty = 1;
-            return;
-        }
-    }
-}
-
-static void Play_Tick(void)
-{
-    songTimeMs++;
-    uint32_t t = songTimeMs;
-
-    /* --- buzzer: start each note at its hit time, stop it before the next --- */
-    if (nextNote < SONG_LEN && t >= noteHitTime[nextNote])
-    {
-        buzzerSetNote(&buzzer1, chromaticScale[song[nextNote].note], song[nextNote].octave);
-        buzzerEnable(&buzzer1);
-        noteOffAt = t + song[nextNote].durationMs - NOTE_GAP_MS;
-        buzzerOn = 1;
-        nextNote++;
-    }
-    if (buzzerOn && t >= noteOffAt)
-    {
-        buzzerDisable(&buzzer1);
-        buzzerOn = 0;
-    }
-
-    /* --- buttons: LEDs follow presses; new presses are judged every 5 ms --- */
-    uint8_t mask = Button_Mask();
-    LEDs_Set(mask);
-
-    if ((t % 5) == 0)
-    {
-        uint8_t pressed = mask & (uint8_t)~prevMask;   /* newly pressed only */
-        prevMask = mask;
-        for (uint8_t lane = 0; lane < NUM_LANES; lane++)
-        {
-            if (pressed & (1u << lane))
-                Judge_Press(lane);
-        }
-    }
-
-    /* --- notes whose window has fully passed become misses --- */
-    while (missScanIdx < SONG_LEN &&
-           (noteHitTime[missScanIdx] + HIT_WINDOW_MS) < t)
-    {
-        if (noteStatus[missScanIdx] == NOTE_PENDING)
-        {
-            noteStatus[missScanIdx] = NOTE_MISSED;
-            misses++;
-            scoreDirty = 1;
-        }
-        missScanIdx++;
-    }
-
-    if (++frameDiv >= FRAME_MS)
-    {
-        frameDiv = 0;
-        frameFlag = 1;
-    }
-
-    if (t >= songEndMs)
-    {
-        for (uint8_t i = 0; i < SONG_LEN; i++)
-        {
-            if (noteStatus[i] == NOTE_PENDING)
-            {
-                noteStatus[i] = NOTE_MISSED;
-                misses++;
-            }
-        }
-        buzzerDisable(&buzzer1);
-        buzzerOn = 0;
-        LEDs_AllOff();
-        gameState = GAME_STATE_RESULT;
-    }
-}
-
-/* Called from TIM2_IRQHandler every 1 ms */
-static void Game_Tick(void)
-{
-    g_ms++;
-
-    switch (gameState)
-    {
-        case GAME_STATE_COUNTDOWN:
-            if (countdownMs > 0)
-                countdownMs--;
-            if (countdownMs == 0)
-                gameState = GAME_STATE_PLAYING; //2c
-            break;
-
-        case GAME_STATE_PLAYING:
-            Play_Tick();
-            break;
-
-        default:
-            break;
-    }
-}
-
-static uint8_t Select_Event(void)
-{
-    static uint8_t  prev = 0;
-    static uint32_t lastAccepted = 0;
-
-    uint8_t now = SELECT_PRESSED() ? 1 : 0;
-    uint8_t ev = 0;
-
-    if (now && !prev && (g_ms - lastAccepted) >= SELECT_LOCKOUT_MS)
-    {
-        lastAccepted = g_ms;
-        ev = 1;
-    }
-    prev = now;
-    return ev;
-}
-static void Print_Num(uint8_t v)
-{
-    char b[4];
-    uint8_t n = 0;
-
-    if (v >= 100)
-    {
-        b[n++] = (char)('0' + v / 100);
-        v %= 100;
-        b[n++] = (char)('0' + v / 10);
-    }
-    else if (v >= 10)
-    {
-        b[n++] = (char)('0' + v / 10);
-    }
-    b[n++] = (char)('0' + v % 10);
-    b[n] = '\0';
-    Display_print(b);
-}
-static void Show_Welcome(void)
-{
     Display_fillScreen(ST7735_BLACK);
-
-    Display_setTextColor(ST7735_YELLOW);
-    Display_setTextSize(2, 2);
-    Display_setCursor(28, 25);
-    Display_print("GUITAR");
-    Display_setCursor(40, 45);
-    Display_print("HERO");
-
-    Display_setTextColor(ST7735_WHITE);
-    Display_setTextSize(1, 1);
-    Display_setCursor(10, 100);
-    Display_print("Press the joystick");
-    Display_setCursor(40, 112);
-    Display_print("to begin");
+    LEDs_Set((1u << MAX_HP) - 1u);
+    state = STATE_PLAYING;
+    gameStartMs = g_ms;
 }
 
-static void Show_Countdown_Screen(void)
+static void Run_Game(uint8_t pressed)
 {
-    Display_fillScreen(ST7735_BLACK);
-    Display_setTextColor(ST7735_WHITE);
-    Display_setTextSize(1, 1);
-    Display_setCursor(36, 30);
-    Display_print("Get ready!");
-    lastCountNum = 0;
-}
+    const GameInfo *g = Game_Info();
+    uint32_t elapsed = g_ms - gameStartMs;
 
-static void Update_Countdown(void)
-{
-    uint8_t num = (uint8_t)((countdownMs + 999u) / 1000u);
+    if (elapsed - g->timeMs < SIM_STEP_MS)
+        return;                                     /* next step not due */
 
-    if (num != 0 && num != lastCountNum)
+    int16_t x = Ship_X_From_Pot();
+
+    /* run every step that is due, so game time follows the hardware timer */
+    while (g->hp > 0 && elapsed - g->timeMs >= SIM_STEP_MS)
     {
-        lastCountNum = num;
-        Display_fillRect(44, 56, 40, 40, ST7735_BLACK);
-        Display_setTextColor(ST7735_WHITE);
-        Display_setTextSize(4, 4);
-        Display_setCursor(52, 60);
-        char s[2] = { (char)('0' + num), '\0' };
-        Display_print(s);
+        Game_Step(pressed, x);
+        pressed = 0;
     }
-}
 
-static void Draw_Score_Bar(void)
-{
-    Display_fillRect(0, 0, 128, SCORE_BAR_H, ST7735_BLACK);
-    Display_setTextColor(ST7735_WHITE);
-    Display_setTextSize(1, 1);
-    Display_setCursor(2, 2);
-    Display_print("Hit ");
-    Print_Num(hits);
-    Display_print("   Miss ");
-    Print_Num(misses);
-}
-static void Draw_Keys(void)
-{
-    uint8_t m = Button_Mask();
-    if (m == lastKeyMask)
+    LEDs_Set((uint8_t)((1u << g->hp) - 1u));        /* one LED per HP */
+
+    if (g->hp == 0)
+    {
+        bool newBest = g->timeMs > bestMs;
+        if (newBest)
+            bestMs = g->timeMs;
+        state = STATE_GAME_OVER;
+        stateStartMs = g_ms;
+        Take_Presses();
+        Show_Game_Over(newBest);
         return;
-    lastKeyMask = m;
-
-    for (int i = 0; i < NUM_LANES; i++)
-    {
-        Display_fillRect(i * LANE_W + 2, KEY_Y, LANE_W - 4, KEY_H,
-                         (m & (1u << i)) ? laneColors[i] : COLOR_DKGRAY);
-    }
-}
-
-static void Draw_Play_Static(void)
-{
-    Display_fillScreen(ST7735_BLACK);
-
-    for (int i = 1; i < NUM_LANES; i++)
-        Display_fillRect(i * LANE_W, TOP_Y, 1, (KEY_Y + KEY_H) - TOP_Y, COLOR_DKGRAY);
-
-    for (int i = 0; i < SONG_LEN; i++)
-    {
-        prevY[i] = -1;
-        drawnStatus[i] = NOTE_PENDING;
-    }
-    Draw_Score_Bar();
-    lastKeyMask = 0xFF;
-    Draw_Keys();
-}
-static void Draw_Play_Frame(void)
-{
-    uint32_t t = songTimeMs;
-
-    if (scoreDirty)
-    {
-        scoreDirty = 0;
-        Draw_Score_Bar();
     }
 
-    for (int i = 0; i < SONG_LEN; i++)
-    {
-        uint8_t st = noteStatus[i];
-        int16_t wantY = -1;
-
-        if (st != NOTE_HIT)
-        {
-            int32_t y = HIT_Y + ((int32_t)t - (int32_t)noteHitTime[i]) / MS_PER_PX;
-            if (y >= TOP_Y && y <= NOTE_BOTTOM_Y)
-                wantY = (int16_t)y;
-        }
-
-        int16_t oldY = prevY[i];
-        uint8_t x = (uint8_t)(song[i].lane * LANE_W + (LANE_W - NOTE_W) / 2);
-
-        if (oldY >= 0)
-        {
-            if (wantY < 0)
-            {
-                Display_fillRect(x, oldY, NOTE_W, NOTE_H, ST7735_BLACK);   /* hit or off-screen */
-            }
-            else if (wantY > oldY)
-            {
-                int16_t d = wantY - oldY;
-                if (d > NOTE_H) d = NOTE_H;
-                Display_fillRect(x, oldY, NOTE_W, d, ST7735_BLACK);        /* uncovered strip */
-            }
-        }
-
-        if (wantY >= 0 && (wantY != oldY || st != drawnStatus[i]))
-        {
-            Display_fillRect(x, wantY, NOTE_W, NOTE_H,
-                             (st == NOTE_MISSED) ? COLOR_GRAY : laneColors[song[i].lane]);
-        }
-
-        prevY[i] = wantY;
-        drawnStatus[i] = st;
-    }
-
-    Display_fillRect(0, HIT_Y + NOTE_H / 2 - 1, 128, 2, ST7735_WHITE);
-
-    Draw_Keys();
-}
-
-/* REQUIREMENT 4: win / lose screen, both show the score */
-static void Show_Result(void)
-{
-    uint8_t h = hits;
-    uint8_t m = misses;
-    uint8_t pct = (uint8_t)(((uint32_t)h * 100u) / SONG_LEN);
-    uint8_t win = (pct >= WIN_PERCENT);
-
-    Display_fillScreen(ST7735_BLACK);
-
-    Display_setTextColor(win ? ST7735_GREEN : ST7735_RED);
-    Display_setTextSize(2, 2);
-    Display_setCursor(16, 20);
-    Display_print(win ? "YOU WIN!" : "YOU LOSE");
-
-    Display_setTextColor(ST7735_WHITE);
-    Display_setTextSize(1, 1);
-
-    Display_setCursor(10, 60);
-    Display_print("Hits:     ");
-    Print_Num(h);
-    Display_print(" / ");
-    Print_Num(SONG_LEN);
-
-    Display_setCursor(10, 75);
-    Display_print("Misses:   ");
-    Print_Num(m);
-
-    Display_setCursor(10, 90);
-    Display_print("Accuracy: ");
-    Print_Num(pct);
-    Display_print("%");
-
-    Display_setCursor(10, 125);
-    Display_print("Press SELECT");
-    Display_setCursor(10, 137);
-    Display_print("to return to menu");
-}
-
-static void Enter_Screen(GameState s)
-{
-    switch (s)
-    {
-        case GAME_STATE_WELCOME:   Show_Welcome();          break;
-        case GAME_STATE_COUNTDOWN: Show_Countdown_Screen(); break;
-        case GAME_STATE_PLAYING:   Draw_Play_Static();      break;
-        case GAME_STATE_RESULT:    Show_Result();           break;
-        default: break;
-    }
+    Game_Render(framebuffer);
+    Push_Field();
+    Draw_HUD();
 }
 
 /* USER CODE END 0 */
@@ -700,11 +860,9 @@ int main(void)
   MX_RNG_Init();
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
-  SET_BUZZER_VOLUME(50);
-  DWT_Init();
   Game_GPIO_Init();
-  Song_Init();
   Game_Timer_Init();                 /* TIM2 now ticking g_ms every 1 ms */
+  Pot_Init();
 
   TFTShield18_create(&hi2c1);
 
@@ -714,45 +872,62 @@ int main(void)
   }
 
   TFTShield18_tftReset(true);
-  Wait_Ms_Timer(100);                /* one-time start-up wait, measured by TIM2 */
+  Wait_Ms(100);
 
   Display_create(&hspi2, DISP_CS_Pin, DISP_CS_GPIO_Port,
                  DISP_DCX_SEL_Pin, DISP_DCX_SEL_GPIO_Port);
 
   Display_init(INITR_BLACKTAB);
   Display_setRotation(0);
+  Display_setTextWrap(false);
 
   TFTShield18_setBacklight(TFTSHIELD_BACKLIGHT_ON);
 
-  int drawnState = -1;               /* force first screen to draw */
+  Enter_Welcome();
+
+  uint8_t  selectWas = 0, pending = 0;
+  uint32_t lastPoll = 0;
 
   while (1)
   {
-      /* SELECT: starts the game from the welcome screen, and from ANY other
-         state returns to the welcome screen (REQUIREMENT 2a / 2b / 4b) */
-      if (Select_Event())
+      pending |= Take_Presses();
+
+      /* the joystick button is on the shield (I2C), so poll it less often */
+      uint8_t selectEvent = 0;
+      if (g_ms - lastPoll >= 50)
       {
-          if (gameState == GAME_STATE_WELCOME)
-              Start_Game();
-          else
-              Reset_Game();
+          lastPoll = g_ms;
+          uint8_t down = (TFTShield18_readButtons() & TFTSHIELD_BUTTON_IN) == 0;
+          selectEvent = down && !selectWas;
+          selectWas = down;
       }
 
-      GameState s = gameState;
+      switch (state)
+      {
+          case STATE_WELCOME:
+              if (selectEvent || pending)
+                  Start_Game();
+              pending = 0;
+              break;
 
-      if ((int)s != drawnState)
-      {
-          drawnState = (int)s;
-          Enter_Screen(s);
-      }
-      else if (s == GAME_STATE_COUNTDOWN)
-      {
-          Update_Countdown();
-      }
-      else if (s == GAME_STATE_PLAYING && frameFlag)
-      {
-          frameFlag = 0;
-          Draw_Play_Frame();
+          case STATE_PLAYING:
+              if (selectEvent)
+              {
+                  Enter_Welcome();           /* quit: run is not recorded */
+                  pending = 0;
+              }
+              else if (g_ms - gameStartMs - Game_Info()->timeMs >= SIM_STEP_MS)
+              {
+                  Run_Game(pending);
+                  pending = 0;
+              }
+              break;
+
+          case STATE_GAME_OVER:
+              if ((selectEvent || pending) && g_ms - stateStartMs >= GAMEOVER_LOCK_MS)
+                  Enter_Welcome();
+              pending = 0;
+              break;
       }
   }
   /* USER CODE END 2 */
